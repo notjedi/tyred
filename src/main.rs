@@ -1,10 +1,16 @@
 #![no_std]
 #![no_main]
 
+use embassy_futures::select::Either::{First, Second};
+use embassy_futures::select::select;
+use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_time::Timer;
+use heapless::String;
 use panic_halt as _;
 
 use embassy_executor::Spawner;
-use embassy_futures::join::join;
+use embassy_futures::join::join3;
 use embassy_nrf::config::{Config, HfclkSource};
 use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::{HardwareVbusDetect, VbusDetect};
@@ -17,6 +23,20 @@ bind_interrupts!(struct Irqs {
     USBD => usb::InterruptHandler<peripherals::USBD>;
     CLOCK_POWER => usb::vbus_detect::InterruptHandler;
 });
+
+static LOG_SIZE: usize = 64;
+static LOG: Channel<ThreadModeRawMutex, String<LOG_SIZE>, 32> = Channel::new();
+
+/*
+
+1. https://github.com/embassy-rs/embassy/blob/main/examples/nrf52840/src/bin/pubsub.rs
+2. https://github.com/embassy-rs/embassy/blob/main/examples/nrf52840/src/bin/usb_serial_multitask.rs
+3. https://github.com/embassy-rs/embassy/blob/main/examples/nrf52840/src/bin/raw_spawn.rs
+
+*/
+
+// https://github.com/embassy-rs/embassy/blob/main/examples/nrf52840/src/bin/pubsub.rs
+//
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
@@ -45,7 +65,7 @@ async fn main(_spawner: Spawner) {
     let mut msos_descriptor_buf = [0; 256];
     let mut control_buf = [0; 256];
 
-    let max_packet_size = 64;
+    let max_packet_size = LOG_SIZE as u16;
     let mut state = State::new();
     let mut builder = Builder::new(
         driver,
@@ -60,27 +80,37 @@ async fn main(_spawner: Spawner) {
     let mut usb = builder.build();
     let usb_fut = usb.run();
 
-    let echo_fut = async {
+    let read_write_fut = async {
         cdc_acm.wait_connection().await;
-        let _ = echo(&mut cdc_acm).await;
+        let _ = read_write(&mut cdc_acm).await;
     };
 
-    join(usb_fut, echo_fut).await;
+    join3(usb_fut, read_write_fut, write_to_channel()).await;
 }
 
-async fn echo<'d, V: VbusDetect + 'd>(
+async fn write_to_channel() -> Result<(), heapless::CapacityError> {
+    loop {
+        Timer::after_secs(10).await;
+        let msg = String::<LOG_SIZE>::try_from("Hi from write_to_channel")?;
+        LOG.send(msg).await;
+    }
+}
+
+async fn read_write<'d, V: VbusDetect + 'd>(
     cdc_acm: &mut CdcAcmClass<'d, Driver<'d, V>>,
 ) -> Result<(), EndpointError> {
-    let mut buf = [0; 64];
+    let mut buf = [0u8; LOG_SIZE];
     loop {
-        let size = cdc_acm.read_packet(&mut buf).await?;
-        for i in 0..size {
-            if buf[i] >= b'A' && buf[i] <= b'Z' {
-                buf[i] += 32;
-            } else if buf[i] >= b'a' && buf[i] <= b'z' {
-                buf[i] -= 32;
+        match select(cdc_acm.read_packet(&mut buf), LOG.receive()).await {
+            First(res) => {
+                let size = res?;
+                let data = &mut buf[..size];
+                data.make_ascii_lowercase();
+                cdc_acm.write_packet(data).await?;
             }
-        }
-        cdc_acm.write_packet(&mut buf[..size]).await?;
+            Second(msg) => {
+                cdc_acm.write_packet(msg.as_bytes()).await?;
+            }
+        };
     }
 }

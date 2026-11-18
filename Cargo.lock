@@ -954,8 +954,10 @@ dependencies = [
  "embassy-executor",
  "embassy-futures",
  "embassy-nrf",
+ "embassy-sync",
  "embassy-time",
  "embassy-usb",
+ "heapless 0.9.3",
  "panic-halt",
 ]
 
