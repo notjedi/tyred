@@ -10,7 +10,7 @@ use heapless::String;
 use panic_halt as _;
 
 use embassy_executor::Spawner;
-use embassy_futures::join::join3;
+use embassy_futures::join::join;
 use embassy_nrf::config::{Config, HfclkSource};
 use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::{HardwareVbusDetect, VbusDetect};
@@ -24,7 +24,7 @@ bind_interrupts!(struct Irqs {
     CLOCK_POWER => usb::vbus_detect::InterruptHandler;
 });
 
-static LOG_SIZE: usize = 64;
+const LOG_SIZE: usize = 64;
 static LOG: Channel<ThreadModeRawMutex, String<LOG_SIZE>, 32> = Channel::new();
 
 /*
@@ -34,9 +34,6 @@ static LOG: Channel<ThreadModeRawMutex, String<LOG_SIZE>, 32> = Channel::new();
 3. https://github.com/embassy-rs/embassy/blob/main/examples/nrf52840/src/bin/raw_spawn.rs
 
 */
-
-// https://github.com/embassy-rs/embassy/blob/main/examples/nrf52840/src/bin/pubsub.rs
-//
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
@@ -81,18 +78,23 @@ async fn main(_spawner: Spawner) {
     let usb_fut = usb.run();
 
     let read_write_fut = async {
-        cdc_acm.wait_connection().await;
-        let _ = read_write(&mut cdc_acm).await;
+        loop {
+            cdc_acm.wait_connection().await;
+            while !cdc_acm.dtr() {
+                Timer::after_millis(10).await;
+            }
+            Timer::after_millis(200).await;
+            let _ = read_write(&mut cdc_acm).await;
+        }
     };
 
-    join3(usb_fut, read_write_fut, write_to_channel()).await;
+    log("starting\r\n").await;
+    join(usb_fut, read_write_fut).await;
 }
 
-async fn write_to_channel() -> Result<(), heapless::CapacityError> {
-    loop {
-        Timer::after_secs(10).await;
-        let msg = String::<LOG_SIZE>::try_from("Hi from write_to_channel")?;
-        LOG.send(msg).await;
+async fn log(msg: &str) {
+    if let Ok(s) = String::try_from(msg) {
+        LOG.send(s).await;
     }
 }
 
@@ -110,6 +112,9 @@ async fn read_write<'d, V: VbusDetect + 'd>(
             }
             Second(msg) => {
                 cdc_acm.write_packet(msg.as_bytes()).await?;
+                if msg.len() == LOG_SIZE {
+                    cdc_acm.write_packet(&[]).await?;
+                }
             }
         };
     }
