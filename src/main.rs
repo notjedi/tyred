@@ -3,6 +3,10 @@
 
 use embassy_futures::select::Either::{First, Second};
 use embassy_futures::select::select;
+use embassy_nrf::gpio::{Level, OutputDrive};
+use embassy_nrf::gpiote::OutputChannelPolarity;
+use embassy_nrf::ppi::Ppi;
+use embassy_nrf::timer::Timer as HwTimer;
 use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::Timer;
@@ -14,7 +18,7 @@ use embassy_futures::join::join;
 use embassy_nrf::config::{Config, HfclkSource};
 use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::{HardwareVbusDetect, VbusDetect};
-use embassy_nrf::{bind_interrupts, peripherals, usb};
+use embassy_nrf::{bind_interrupts, gpiote, peripherals, usb};
 use embassy_usb::Builder;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::driver::EndpointError;
@@ -87,6 +91,27 @@ async fn main(_spawner: Spawner) {
             let _ = read_write(&mut cdc_acm).await;
         }
     };
+
+    let led_pin = nn.P0_15;
+    let chan = nn.GPIOTE_CH0;
+    let led_chan = gpiote::OutputChannel::new(
+        chan,
+        led_pin,
+        Level::Low,
+        OutputDrive::Standard,
+        OutputChannelPolarity::Toggle,
+    );
+
+    let timer = HwTimer::new(nn.TIMER0);
+    timer.set_frequency(embassy_nrf::timer::Frequency::F31250Hz);
+    timer.cc(0).write(31250 * 5);
+    timer.cc(0).short_compare_clear();
+
+    let mut led_ppi =
+        Ppi::new_one_to_one(nn.PPI_CH0, timer.cc(0).event_compare(), led_chan.task_out());
+    led_ppi.enable();
+
+    timer.start();
 
     log("starting\r\n").await;
     join(usb_fut, read_write_fut).await;
