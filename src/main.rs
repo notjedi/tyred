@@ -102,17 +102,6 @@ async fn main(_spawner: Spawner) {
         OutputChannelPolarity::Toggle,
     );
 
-    let timer = HwTimer::new(nn.TIMER0);
-    timer.set_frequency(embassy_nrf::timer::Frequency::F31250Hz);
-    timer.cc(0).write(31250 * 5);
-    timer.cc(0).short_compare_clear();
-
-    let mut led_ppi =
-        Ppi::new_one_to_one(nn.PPI_CH0, timer.cc(0).event_compare(), led_chan.task_out());
-    led_ppi.enable();
-
-    timer.start();
-
     let btn = nn.P0_31;
     let btn_chan = InputChannel::new(
         nn.GPIOTE_CH1,
@@ -121,7 +110,7 @@ async fn main(_spawner: Spawner) {
         gpiote::InputChannelPolarity::HiToLo,
     );
 
-    let mut btn_ppi = Ppi::new_one_to_one(nn.PPI_CH1, btn_chan.event_in(), led_chan.task_clr());
+    let mut btn_ppi = Ppi::new_one_to_one(nn.PPI_CH1, btn_chan.event_in(), led_chan.task_out());
     btn_ppi.enable();
 
     log("starting\r\n").await;
