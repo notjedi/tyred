@@ -3,8 +3,8 @@
 
 use embassy_futures::select::Either::{First, Second};
 use embassy_futures::select::select;
-use embassy_nrf::gpio::{Level, OutputDrive};
-use embassy_nrf::gpiote::OutputChannelPolarity;
+use embassy_nrf::gpio::{Level, OutputDrive, Pull};
+use embassy_nrf::gpiote::{InputChannel, OutputChannelPolarity};
 use embassy_nrf::ppi::Ppi;
 use embassy_nrf::timer::Timer as HwTimer;
 use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
@@ -112,6 +112,17 @@ async fn main(_spawner: Spawner) {
     led_ppi.enable();
 
     timer.start();
+
+    let btn = nn.P0_31;
+    let btn_chan = InputChannel::new(
+        nn.GPIOTE_CH1,
+        btn,
+        Pull::Up,
+        gpiote::InputChannelPolarity::HiToLo,
+    );
+
+    let mut btn_ppi = Ppi::new_one_to_one(nn.PPI_CH1, btn_chan.event_in(), led_chan.task_clr());
+    btn_ppi.enable();
 
     log("starting\r\n").await;
     join(usb_fut, read_write_fut).await;
