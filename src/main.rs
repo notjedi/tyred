@@ -6,7 +6,6 @@ use embassy_futures::select::select;
 use embassy_nrf::gpio::{Level, OutputDrive, Pull};
 use embassy_nrf::gpiote::{InputChannel, OutputChannelPolarity};
 use embassy_nrf::ppi::Ppi;
-use embassy_nrf::timer::Timer as HwTimer;
 use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::Timer;
@@ -17,15 +16,21 @@ use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_nrf::config::{Config, HfclkSource};
 use embassy_nrf::usb::Driver;
-use embassy_nrf::usb::vbus_detect::{HardwareVbusDetect, VbusDetect};
+use embassy_nrf::usb::vbus_detect::{SoftwareVbusDetect, VbusDetect};
 use embassy_nrf::{bind_interrupts, gpiote, peripherals, usb};
 use embassy_usb::Builder;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::driver::EndpointError;
+use nrf_mpsl::{raw, MultiprotocolServiceLayer, Peripherals};
+use static_cell::StaticCell;
 
 bind_interrupts!(struct Irqs {
     USBD => usb::InterruptHandler<peripherals::USBD>;
-    CLOCK_POWER => usb::vbus_detect::InterruptHandler;
+    EGU0_SWI0 => nrf_mpsl::LowPrioInterruptHandler;
+    CLOCK_POWER => nrf_mpsl::ClockInterruptHandler;
+    RADIO => nrf_mpsl::HighPrioInterruptHandler;
+    TIMER0 => nrf_mpsl::HighPrioInterruptHandler;
+    RTC0 => nrf_mpsl::HighPrioInterruptHandler;
 });
 
 const LOG_SIZE: usize = 64;
@@ -40,7 +45,7 @@ static LOG: Channel<ThreadModeRawMutex, String<LOG_SIZE>, 32> = Channel::new();
 */
 
 #[embassy_executor::main]
-async fn main(_spawner: Spawner) {
+async fn main(spawner: Spawner) {
     /*
     we can also do the following:
       use embassy_nrf::pac;
@@ -52,7 +57,8 @@ async fn main(_spawner: Spawner) {
     config.hfclk_source = HfclkSource::ExternalXtal;
     let nn = embassy_nrf::init(config);
 
-    let driver = Driver::new(nn.USBD, Irqs, HardwareVbusDetect::new(Irqs));
+    let software_vbus_detect = SoftwareVbusDetect::new(true, true);
+    let driver = Driver::new(nn.USBD, Irqs, &software_vbus_detect);
 
     let mut usb_config = embassy_usb::Config::new(0xc0de, 0xcafe);
     usb_config.manufacturer = Some("Indiska");
@@ -113,8 +119,26 @@ async fn main(_spawner: Spawner) {
     let mut btn_ppi = Ppi::new_one_to_one(nn.PPI_CH1, btn_chan.event_in(), led_chan.task_out());
     btn_ppi.enable();
 
+    let peri = Peripherals::new(nn.RTC0, nn.TIMER0, nn.TEMP, nn.PPI_CH19, nn.PPI_CH30, nn.PPI_CH31);
+    let lfclk_cfg = raw::mpsl_clock_lfclk_cfg_t {
+        source: raw::MPSL_CLOCK_LF_SRC_RC as u8,
+        rc_ctiv: 32,
+        rc_temp_ctiv: 1,
+        accuracy_ppm: raw::MPSL_DEFAULT_CLOCK_ACCURACY_PPM as u16,
+        skip_wait_lfclk_started: true,
+    };
+    static MPSL: StaticCell<MultiprotocolServiceLayer> =  StaticCell::new();
+    let mpsl = MPSL.init(MultiprotocolServiceLayer::new(peri, Irqs, lfclk_cfg).unwrap());
+
+    spawner.spawn(mpsl_task(mpsl).unwrap());
+
     log("starting\r\n").await;
     join(usb_fut, read_write_fut).await;
+}
+
+#[embassy_executor::task]
+async fn mpsl_task(mpsl: &'static MultiprotocolServiceLayer<'static>) {
+    mpsl.run().await
 }
 
 async fn log(msg: &str) {
