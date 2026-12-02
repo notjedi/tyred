@@ -13,11 +13,11 @@ use heapless::String;
 use panic_halt as _;
 
 use embassy_executor::Spawner;
-use embassy_futures::join::join;
+use embassy_futures::join::join3;
 use embassy_nrf::config::{Config, HfclkSource};
 use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::{SoftwareVbusDetect, VbusDetect};
-use embassy_nrf::{bind_interrupts, gpiote, peripherals, usb};
+use embassy_nrf::{bind_interrupts, gpiote, pac, peripherals, usb};
 use embassy_usb::Builder;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::driver::EndpointError;
@@ -98,6 +98,27 @@ async fn main(spawner: Spawner) {
         }
     };
 
+    let vbus_detect_fut = async {
+        let mut plugged = false;
+        let mut ready = false;
+
+        loop {
+            let s = pac::POWER.usbregstatus().read();
+            if s.vbusdetect() != plugged {
+                plugged = s.vbusdetect();
+                ready = false;
+                software_vbus_detect.detected(plugged);
+            }
+
+            if plugged && !ready && s.outputrdy() {
+                ready = true;
+                software_vbus_detect.ready();
+            }
+
+            Timer::after_millis(100).await;
+        }
+    };
+
     let led_pin = nn.P0_15;
     let chan = nn.GPIOTE_CH0;
     let led_chan = gpiote::OutputChannel::new(
@@ -133,7 +154,7 @@ async fn main(spawner: Spawner) {
     spawner.spawn(mpsl_task(mpsl).unwrap());
 
     log("starting\r\n").await;
-    join(usb_fut, read_write_fut).await;
+    join3(usb_fut, read_write_fut, vbus_detect_fut).await;
 }
 
 #[embassy_executor::task]
