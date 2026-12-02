@@ -18,6 +18,8 @@ use embassy_nrf::config::{Config, HfclkSource};
 use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::{SoftwareVbusDetect, VbusDetect};
 use embassy_nrf::{bind_interrupts, gpiote, pac, peripherals, usb};
+use embassy_nrf::interrupt::{InterruptExt, Priority};
+use embassy_nrf::pac::interrupt;
 use embassy_usb::Builder;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::driver::EndpointError;
@@ -55,9 +57,12 @@ async fn main(spawner: Spawner) {
        */
     let mut config = Config::default();
     config.hfclk_source = HfclkSource::ExternalXtal;
+    config.time_interrupt_priority = Priority::P2;
+    config.gpiote_interrupt_priority = Priority::P2;
     let nn = embassy_nrf::init(config);
+    interrupt::USBD.set_priority(Priority::P2);
 
-    let software_vbus_detect = SoftwareVbusDetect::new(true, true);
+    let software_vbus_detect = SoftwareVbusDetect::new(false, false);
     let driver = Driver::new(nn.USBD, Irqs, &software_vbus_detect);
 
     let mut usb_config = embassy_usb::Config::new(0xc0de, 0xcafe);
@@ -152,6 +157,7 @@ async fn main(spawner: Spawner) {
     let mpsl = MPSL.init(MultiprotocolServiceLayer::new(peri, Irqs, lfclk_cfg).unwrap());
 
     spawner.spawn(mpsl_task(mpsl).unwrap());
+    let _hfclk = mpsl.request_hfclk().await.unwrap();
 
     log("starting\r\n").await;
     join3(usb_fut, read_write_fut, vbus_detect_fut).await;
