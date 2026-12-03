@@ -9,7 +9,7 @@ use embassy_nrf::ppi::Ppi;
 use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::Timer;
-use heapless::String;
+use heapless::{format, String};
 use panic_halt as _;
 
 use embassy_executor::Spawner;
@@ -19,11 +19,14 @@ use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::{SoftwareVbusDetect, VbusDetect};
 use embassy_nrf::{bind_interrupts, gpiote, pac, peripherals, usb};
 use embassy_nrf::interrupt::{InterruptExt, Priority};
+use embassy_nrf::mode::Async;
 use embassy_nrf::pac::interrupt;
+use embassy_nrf::rng::{self, Rng};
 use embassy_usb::Builder;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::driver::EndpointError;
 use nrf_mpsl::{raw, MultiprotocolServiceLayer, Peripherals};
+use nrf_sdc::SoftdeviceController;
 use static_cell::StaticCell;
 
 bind_interrupts!(struct Irqs {
@@ -33,6 +36,7 @@ bind_interrupts!(struct Irqs {
     RADIO => nrf_mpsl::HighPrioInterruptHandler;
     TIMER0 => nrf_mpsl::HighPrioInterruptHandler;
     RTC0 => nrf_mpsl::HighPrioInterruptHandler;
+    RNG => rng::InterruptHandler<peripherals::RNG>;
 });
 
 const LOG_SIZE: usize = 64;
@@ -156,7 +160,47 @@ async fn main(spawner: Spawner) {
     static MPSL: StaticCell<MultiprotocolServiceLayer> =  StaticCell::new();
     let mpsl = MPSL.init(MultiprotocolServiceLayer::new(peri, Irqs, lfclk_cfg).unwrap());
 
+    let sdc_peri = nrf_sdc::Peripherals::new(
+        nn.PPI_CH17,
+        nn.PPI_CH18,
+        nn.PPI_CH20,
+        nn.PPI_CH21,
+        nn.PPI_CH22,
+        nn.PPI_CH23,
+        nn.PPI_CH24,
+        nn.PPI_CH25,
+        nn.PPI_CH26,
+        nn.PPI_CH27,
+        nn.PPI_CH28,
+        nn.PPI_CH29,
+    );
+
+    static RNG: StaticCell<Rng<Async>> = StaticCell::new();
+    let rng = RNG.init(Rng::new(nn.RNG, Irqs));
+
+    const SDC_MEM_SIZE: usize = 1520;
+    static SDC_MEM: StaticCell<nrf_sdc::Mem<SDC_MEM_SIZE>> = StaticCell::new();
+    let sdc_mem = SDC_MEM.init(nrf_sdc::Mem::new());
+
+    // Initialize the SoftDevice Controller
+    let sdc_builder = nrf_sdc::Builder::new()
+        .unwrap()
+        .support_central()
+        .support_scan()
+        .central_count(1)
+        .unwrap();
+
+    // let required_mem = sdc_builder.required_memory().unwrap();
+    // log(format!(64; "required_mem: {required_mem}\r\n").unwrap().as_str()).await;
+
+    static SDC: StaticCell<SoftdeviceController> =  StaticCell::new();
+    let sdc = SDC.init(
+        sdc_builder.build(sdc_peri, rng, mpsl, sdc_mem).unwrap()
+    );
+    log("sdc ok\r\n").await;
+
     spawner.spawn(mpsl_task(mpsl).unwrap());
+    spawner.spawn(sdc_task(sdc).unwrap());
     let _hfclk = mpsl.request_hfclk().await.unwrap();
 
     log("starting\r\n").await;
@@ -171,6 +215,22 @@ async fn mpsl_task(mpsl: &'static MultiprotocolServiceLayer<'static>) {
 async fn log(msg: &str) {
     if let Ok(s) = String::try_from(msg) {
         LOG.send(s).await;
+    }
+}
+
+#[embassy_executor::task]
+async fn sdc_task(sdc: &'static SoftdeviceController<'static>) -> ! {
+    loop {
+        let mut evt_buf = [0; nrf_sdc::raw::HCI_MSG_BUFFER_MAX_SIZE as usize];
+        match sdc.hci_get(&mut evt_buf).await {
+            Ok(_event) => {
+                // Handle Bluetooth events
+            }
+            Err(e) => {
+                // Handle errors
+                panic!("sdc_task error: {:?}", e)
+            }
+        }
     }
 }
 
