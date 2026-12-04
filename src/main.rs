@@ -1,8 +1,9 @@
 #![no_std]
 #![no_main]
 
+use bt_hci::param::{FilterDuplicates, LeExtAdvReportsIter};
 use embassy_executor::Spawner;
-use embassy_futures::join::join5;
+use embassy_futures::join::{join, join3};
 use embassy_futures::select::{Either, select};
 use embassy_nrf::config::{Config, HfclkSource};
 use embassy_nrf::gpio::{Level, OutputDrive, Pull};
@@ -22,10 +23,14 @@ use embassy_time::Timer;
 use embassy_usb::Builder;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::driver::EndpointError;
-use heapless::String;
+use heapless::{String, format};
 use nrf_mpsl::{MultiprotocolServiceLayer, raw};
 use nrf_sdc::SoftdeviceController;
 use panic_halt as _;
+use trouble_host::{Address, HostResources};
+use trouble_host::connection::ScanConfig;
+use trouble_host::prelude::{DefaultPacketPool, EventHandler};
+use trouble_host::scan::Scanner;
 
 bind_interrupts!(struct Irqs {
     USBD => usb::InterruptHandler<peripherals::USBD>;
@@ -42,7 +47,14 @@ static LOG: Channel<ThreadModeRawMutex, String<LOG_SIZE>, 32> = Channel::new();
 
 /// Bytes the SDC needs for the features turned on in `build_sdc`.
 /// Get it from `Builder::required_memory()` whenever those features change.
-const SDC_MEM_SIZE: usize = 1520;
+// const SDC_MEM_SIZE: usize = 1520; // for legacy
+// const SDC_MEM_SIZE: usize = 2784; // w peripheral and adv count
+const SDC_MEM_SIZE: usize = 2368;
+
+const CONNECTIONS_MAX: usize = 1;
+const L2CAP_CHANNELS_MAX: usize = 2;
+
+struct Printer;
 
 /*
 
@@ -194,18 +206,41 @@ async fn main(_spawner: Spawner) {
         nn.PPI_CH28,
         nn.PPI_CH29,
     );
+
+    /*
+    let builder = nrf_sdc::Builder::new().unwrap()
+        .support_central()
+        .support_scan()
+        .support_ext_scan()
+        .central_count(1).unwrap()
+        .peripheral_count(0).unwrap()
+        .adv_count(0).unwrap();
+
+    let required_mem = builder.required_memory().unwrap();
+    log(format!(64; "required_mem: {required_mem}\r\n").unwrap().as_str()).await;
+     */
+
     let sdc = build_sdc(sdc_peri, &mut rng, &mpsl, &mut sdc_mem).unwrap();
     log("sdc ok\r\n").await;
 
+    let addr = Address::random([0xff, 0x8f, 0x1b, 0x05, 0xe4, 0xff]);
+    let mut resources = HostResources::<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX>::new();
+    let stack = trouble_host::new(sdc, &mut resources).set_random_address(addr).build();
+    let (mut central, mut runner) = (stack.central(), stack.runner());
+
+    let scanner_fut = async {
+        let scan_config = ScanConfig { filter_duplicates: FilterDuplicates::Enabled, ..Default::default() };
+        let mut scanner = Scanner::new(&mut central);
+        let _session = scanner.scan_ext(&scan_config).await.unwrap();
+        loop {
+            Timer::after_secs(10).await;
+        }
+    };
+
     log("starting\r\n").await;
-    join5(
-        usb_fut,
-        read_write_fut,
-        vbus_detect_fut,
-        mpsl.run(),
-        sdc_events(&sdc),
-    )
-    .await;
+    let usb_futs = join3(usb_fut, read_write_fut, vbus_detect_fut);
+    let ble_futs = join3(mpsl.run(), runner.run_with_handler(&Printer), scanner_fut);
+    join(usb_futs, ble_futs).await;
 }
 
 /// Configure the SoftDevice Controller for scanning + one central connection.
@@ -219,7 +254,10 @@ fn build_sdc<'d, const N: usize>(
     let builder = nrf_sdc::Builder::new()?
         .support_central()
         .support_scan()
-        .central_count(1)?;
+        .support_ext_scan()
+        .central_count(1)?
+        .peripheral_count(0)?
+        .adv_count(0)?;
 
     // let required_mem = builder.required_memory().unwrap();
     // log(format!(64; "required_mem: {required_mem}\r\n").unwrap().as_str()).await;
@@ -230,19 +268,6 @@ fn build_sdc<'d, const N: usize>(
 async fn log(msg: &str) {
     if let Ok(s) = String::try_from(msg) {
         LOG.send(s).await;
-    }
-}
-
-/// Drain HCI events from the SDC. Remove once trouble-host owns the SDC (step 5).
-async fn sdc_events(sdc: &SoftdeviceController<'_>) -> ! {
-    loop {
-        let mut evt_buf = [0; nrf_sdc::raw::HCI_MSG_BUFFER_MAX_SIZE as usize];
-        match sdc.hci_get(&mut evt_buf).await {
-            Ok(_event) => {
-                // Handle Bluetooth events
-            }
-            Err(e) => panic!("sdc_task error: {:?}", e),
-        }
     }
 }
 
@@ -265,5 +290,19 @@ async fn read_write<'d, V: VbusDetect + 'd>(
                 }
             }
         };
+    }
+}
+
+impl EventHandler for Printer {
+    fn on_ext_adv_reports(&self, reports: LeExtAdvReportsIter) {
+        for report in reports.flatten() {
+            let a = report.addr.raw();
+            let msg = format!(
+                64;
+                "addr: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}; rssi {}; addr_kind: {}\r\n",
+                a[5], a[4], a[3], a[2], a[1], a[0], report.rssi, report.addr_kind.0
+            ).unwrap();
+            let _ = LOG.try_send(msg);
+        }
     }
 }
