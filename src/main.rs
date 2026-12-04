@@ -297,12 +297,14 @@ impl EventHandler for Printer {
     fn on_ext_adv_reports(&self, reports: LeExtAdvReportsIter) {
         for report in reports.flatten() {
             let a = report.addr.raw();
-            let msg = format!(
+            let msg_res = format!(
                 64;
                 "addr: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}; rssi {}; addr_kind: {}\r\n",
                 a[5], a[4], a[3], a[2], a[1], a[0], report.rssi, report.addr_kind.0
-            ).unwrap();
-            let _ = LOG.try_send(msg);
+            );
+            if let Ok(msg) = msg_res {
+                let _ = LOG.try_send(msg);
+            }
         }
     }
 }

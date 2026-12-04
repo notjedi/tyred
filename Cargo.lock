@@ -1338,7 +1338,6 @@ dependencies = [
  "nrf-mpsl",
  "nrf-sdc",
  "panic-halt",
- "static_cell",
  "trouble-host",
 ]
 
