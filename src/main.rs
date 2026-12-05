@@ -1,7 +1,9 @@
 #![no_std]
 #![no_main]
 
-use bt_hci::param::{FilterDuplicates, LeExtAdvReportsIter};
+use bt_hci::param::{BdAddr, FilterDuplicates, LeExtAdvReportsIter};
+use core::cell::RefCell;
+use core::fmt::Write;
 use embassy_executor::Spawner;
 use embassy_futures::join::{join, join3};
 use embassy_futures::select::{Either, select};
@@ -23,14 +25,16 @@ use embassy_time::Timer;
 use embassy_usb::Builder;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::driver::EndpointError;
+use heapless::index_set::FnvIndexSet;
 use heapless::{String, format};
 use nrf_mpsl::{MultiprotocolServiceLayer, raw};
 use nrf_sdc::SoftdeviceController;
 use panic_halt as _;
-use trouble_host::{Address, HostResources};
 use trouble_host::connection::ScanConfig;
 use trouble_host::prelude::{DefaultPacketPool, EventHandler};
 use trouble_host::scan::Scanner;
+use trouble_host::{Address, HostResources};
+use trouble_host::advertise::AdStructure;
 
 bind_interrupts!(struct Irqs {
     USBD => usb::InterruptHandler<peripherals::USBD>;
@@ -54,7 +58,9 @@ const SDC_MEM_SIZE: usize = 2368;
 const CONNECTIONS_MAX: usize = 1;
 const L2CAP_CHANNELS_MAX: usize = 2;
 
-struct Printer;
+struct Printer {
+    seen: RefCell<FnvIndexSet<BdAddr, 16>>,
+}
 
 /*
 
@@ -217,19 +223,25 @@ async fn main(_spawner: Spawner) {
         .adv_count(0).unwrap();
 
     let required_mem = builder.required_memory().unwrap();
-    log(format!(64; "required_mem: {required_mem}\r\n").unwrap().as_str()).await;
+    log(format!(LOG_ZSSIZE; "required_mem: {required_mem}\r\n").unwrap().as_str()).await;
      */
 
     let sdc = build_sdc(sdc_peri, &mut rng, &mpsl, &mut sdc_mem).unwrap();
     log("sdc ok\r\n").await;
 
     let addr = Address::random([0xff, 0x8f, 0x1b, 0x05, 0xe4, 0xff]);
-    let mut resources = HostResources::<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX>::new();
-    let stack = trouble_host::new(sdc, &mut resources).set_random_address(addr).build();
+    let mut resources =
+        HostResources::<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX>::new();
+    let stack = trouble_host::new(sdc, &mut resources)
+        .set_random_address(addr)
+        .build();
     let (mut central, mut runner) = (stack.central(), stack.runner());
 
     let scanner_fut = async {
-        let scan_config = ScanConfig { filter_duplicates: FilterDuplicates::Enabled, ..Default::default() };
+        let scan_config = ScanConfig {
+            filter_duplicates: FilterDuplicates::Enabled,
+            ..Default::default()
+        };
         let mut scanner = Scanner::new(&mut central);
         let _session = scanner.scan_ext(&scan_config).await.unwrap();
         loop {
@@ -237,9 +249,12 @@ async fn main(_spawner: Spawner) {
         }
     };
 
+    let printer = Printer {
+        seen: RefCell::new(FnvIndexSet::new()),
+    };
     log("starting\r\n").await;
     let usb_futs = join3(usb_fut, read_write_fut, vbus_detect_fut);
-    let ble_futs = join3(mpsl.run(), runner.run_with_handler(&Printer), scanner_fut);
+    let ble_futs = join3(mpsl.run(), runner.run_with_handler(&printer), scanner_fut);
     join(usb_futs, ble_futs).await;
 }
 
@@ -260,7 +275,7 @@ fn build_sdc<'d, const N: usize>(
         .adv_count(0)?;
 
     // let required_mem = builder.required_memory().unwrap();
-    // log(format!(64; "required_mem: {required_mem}\r\n").unwrap().as_str()).await;
+    // log(format!(LOG_SIZE; "required_mem: {required_mem}\r\n").unwrap().as_str()).await;
 
     builder.build(p, rng, mpsl, mem)
 }
@@ -297,13 +312,68 @@ impl EventHandler for Printer {
     fn on_ext_adv_reports(&self, reports: LeExtAdvReportsIter) {
         for report in reports.flatten() {
             let a = report.addr.raw();
-            let msg_res = format!(
-                64;
-                "addr: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}; rssi {}; addr_kind: {}\r\n",
-                a[5], a[4], a[3], a[2], a[1], a[0], report.rssi, report.addr_kind.0
-            );
-            if let Ok(msg) = msg_res {
-                let _ = LOG.try_send(msg);
+
+            // First time we see this address: print it once.
+            // Short labels keep the worst case (rssi -100, len 255) under 64 bytes.
+            if let Ok(true) = self.seen.borrow_mut().insert(report.addr) {
+                let msg_res = format!(
+                    LOG_SIZE;
+                    "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} rssi {} kind {} len {}\r\n",
+                    a[5], a[4], a[3], a[2], a[1], a[0], report.rssi, report.addr_kind.0, report.data.len()
+                );
+                if let Ok(msg) = msg_res {
+                    let _ = LOG.try_send(msg);
+                }
+            }
+
+            // Decode every report, not just the first: the name often arrives
+            // in the scan response, a second report from the same address.
+            for ad in AdStructure::decode(report.data).flatten() {
+                match ad {
+                    AdStructure::Flags(_) => {}
+                    AdStructure::IncompleteServiceUuids16(_) => {}
+                    AdStructure::CompleteServiceUuids16(_) => {}
+                    AdStructure::IncompleteServiceUuids32(_) => {}
+                    AdStructure::CompleteServiceUuids32(_) => {}
+                    AdStructure::IncompleteServiceUuids128(_) => {}
+                    AdStructure::CompleteServiceUuids128(_) => {}
+                    AdStructure::TxPowerLevel(_) => {}
+                    AdStructure::ServiceData16 { .. } => {}
+                    AdStructure::CompleteLocalName(n) | AdStructure::ShortenedLocalName(n) => {
+                        // Leave room for "xx:xx:xx:xx:xx:xx name " (23) and "\r\n" (2).
+                        let n = &n[..n.len().min(LOG_SIZE - 25)];
+                        let name = match core::str::from_utf8(n) {
+                            Ok(s) => s,
+                            // The cut landed inside a multi-byte char: keep the valid part.
+                            Err(e) => core::str::from_utf8(&n[..e.valid_up_to()]).unwrap_or(""),
+                        };
+                        let msg_res = format!(
+                            LOG_SIZE;
+                            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} name {name}\r\n",
+                            a[5], a[4], a[3], a[2], a[1], a[0]
+                        );
+                        if let Ok(msg) = msg_res {
+                            let _ = LOG.try_send(msg);
+                        }
+                    }
+                    AdStructure::ManufacturerSpecificData { company_identifier, payload } => {
+                        // Company id is assigned by the Bluetooth SIG (0x004c = Apple, 0x0006 = Microsoft, 0x0075 = Samsung).
+                        let msg_res = format!(
+                            LOG_SIZE;
+                            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} mfg 0x{:04x} len {} ",
+                            a[5], a[4], a[3], a[2], a[1], a[0], company_identifier, payload.len()
+                        );
+                        if let Ok(mut msg) = msg_res {
+                            // First 8 payload bytes as hex; worst case line is ~55 bytes.
+                            for b in payload.iter().take(8) {
+                                let _ = write!(msg, "{b:02x}");
+                            }
+                            let _ = msg.push_str("\r\n");
+                            let _ = LOG.try_send(msg);
+                        }
+                    }
+                    AdStructure::Unknown { .. } => {}
+                }
             }
         }
     }
