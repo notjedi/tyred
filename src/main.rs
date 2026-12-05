@@ -2,7 +2,7 @@
 #![no_main]
 
 use bt_hci::param::{BdAddr, FilterDuplicates, LeExtAdvReport, LeExtAdvReportsIter};
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::fmt::Write;
 use embassy_executor::Spawner;
 use embassy_futures::join::{join, join3};
@@ -21,7 +21,8 @@ use embassy_nrf::usb::{self, Driver};
 use embassy_nrf::{bind_interrupts, pac, peripherals};
 use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
 use embassy_sync::channel::Channel;
-use embassy_time::{Instant, Timer};
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embassy_usb::Builder;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::driver::EndpointError;
@@ -30,8 +31,10 @@ use heapless::{String, format};
 use nrf_mpsl::{MultiprotocolServiceLayer, raw};
 use nrf_sdc::SoftdeviceController;
 use panic_halt as _;
-use trouble_host::connection::ScanConfig;
-use trouble_host::prelude::{DefaultPacketPool, EventHandler};
+use trouble_host::connection::{ConnectConfig, ScanConfig};
+use trouble_host::prelude::{
+    CharacteristicProp, CharacteristicProps, DefaultPacketPool, EventHandler, GattClient, Uuid,
+};
 use trouble_host::scan::Scanner;
 use trouble_host::{Address, HostResources};
 use trouble_host::advertise::AdStructure;
@@ -53,7 +56,9 @@ static LOG: Channel<ThreadModeRawMutex, String<LOG_SIZE>, 32> = Channel::new();
 /// Get it from `Builder::required_memory()` whenever those features change.
 // const SDC_MEM_SIZE: usize = 1520; // for legacy
 // const SDC_MEM_SIZE: usize = 2784; // w peripheral and adv count
-const SDC_MEM_SIZE: usize = 2368;
+// const SDC_MEM_SIZE: usize = 2368; // central + scan + ext scan (invalid combo per sdc.h)
+// Generous until measured: build_sdc logs the real requirement at boot ("sdc mem").
+const SDC_MEM_SIZE: usize = 4096;
 
 const CONNECTIONS_MAX: usize = 1;
 const L2CAP_CHANNELS_MAX: usize = 2;
@@ -87,9 +92,20 @@ struct Device {
     last_seen: Instant,
 }
 
+/// Name of the device we connect to and explore over GATT.
+const TARGET_NAME: &str = "LE_WF-1000XM5";
+/// How many GATT services / characteristics per service we have room for.
+const SERVICES_MAX: usize = 16;
+const CHARS_MAX: usize = 16;
+
+/// The scan handler (sync) hands the target's address to the BLE future (async) through this.
+static TARGET: Signal<ThreadModeRawMutex, Address> = Signal::new();
+
 /// Scan event handler: keeps a table of devices keyed by address.
 struct Printer {
     devices: RefCell<FnvIndexMap<BdAddr, Device, DEVICES_MAX>>,
+    /// Set once TARGET has been signalled, so we only pick the target once.
+    target_found: Cell<bool>,
 }
 
 /*
@@ -256,8 +272,11 @@ async fn main(_spawner: Spawner) {
     log(format!(LOG_ZSSIZE; "required_mem: {required_mem}\r\n").unwrap().as_str()).await;
      */
 
-    let sdc = build_sdc(sdc_peri, &mut rng, &mpsl, &mut sdc_mem).unwrap();
+    let (sdc, sdc_required) = build_sdc(sdc_peri, &mut rng, &mpsl, &mut sdc_mem).unwrap();
     log("sdc ok\r\n").await;
+    if let Ok(msg) = format!(LOG_SIZE; "sdc mem: need {sdc_required}, have {SDC_MEM_SIZE}\r\n") {
+        log(&msg).await;
+    }
 
     let addr = Address::random([0xff, 0x8f, 0x1b, 0x05, 0xe4, 0xff]);
     let mut resources =
@@ -278,54 +297,213 @@ async fn main(_spawner: Spawner) {
         log(&msg).await;
     }
 
-    let scanner_fut = async {
-        let scan_config = ScanConfig {
-            // Our device table dedupes now. The controller's filter would also drop
-            // repeat scan responses, so names are lost once a device is evicted.
-            filter_duplicates: FilterDuplicates::Disabled,
-            ..Default::default()
+    // Scan until TARGET_NAME shows up, connect to it, list its GATT services and
+    // characteristics, then disconnect. The other futures keep running afterwards.
+    let ble_fut = async {
+        // 1. Scan until the handler signals the target's address.
+        let target = {
+            let scan_config = ScanConfig {
+                // Our device table dedupes now. The controller's filter would also drop
+                // repeat scan responses, so names are lost once a device is evicted.
+                filter_duplicates: FilterDuplicates::Disabled,
+                ..Default::default()
+            };
+            let mut scanner = Scanner::new(&mut central);
+            let Ok(session) = scanner.scan_ext(&scan_config).await else {
+                log("scan failed\r\n").await;
+                return;
+            };
+            let target = TARGET.wait().await;
+            // Dropping the session only *requests* a stop; the runner disables
+            // scanning later. `stop()` waits until the controller has really
+            // stopped, otherwise connecting gets "Command Disallowed".
+            session.stop().await;
+            target
         };
-        let mut scanner = Scanner::new(&mut central);
-        let _session = scanner.scan_ext(&scan_config).await.unwrap();
-        loop {
-            Timer::after_secs(10).await;
-        }
+
+        // 2. Connect to exactly that address.
+        log("target found, connecting\r\n").await;
+        let accept_list = [target];
+        let config = ConnectConfig {
+            scan_config: ScanConfig {
+                filter_accept_list: &accept_list,
+                ..Default::default()
+            },
+            connect_params: Default::default(),
+        };
+        // Extended scanning was used, so connect with the extended command too
+        // (the BT spec rejects mixing legacy and extended commands).
+        let conn = match with_timeout(Duration::from_secs(10), central.connect_ext(&config)).await
+        {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(e)) => {
+                if let Ok(msg) = format!(128; "connect failed: {e:?}\r\n") {
+                    log(&msg).await;
+                }
+                return;
+            }
+            Err(_) => {
+                log("connect timed out\r\n").await;
+                return;
+            }
+        };
+        log("connected\r\n").await;
+
+        // 3. GATT discovery. `client.task()` must run alongside: it receives the
+        //    responses that `services()` / `characteristics()` are waiting for.
+        let client = match GattClient::<_, DefaultPacketPool, SERVICES_MAX>::new(&stack, &conn).await
+        {
+            Ok(client) => client,
+            Err(e) => {
+                if let Ok(msg) = format!(128; "gatt client failed: {e:?}\r\n") {
+                    log(&msg).await;
+                }
+                return;
+            }
+        };
+
+        let discover = async {
+            let services = match client.services().await {
+                Ok(services) => services,
+                Err(e) => {
+                    if let Ok(msg) = format!(128; "services failed: {e:?}\r\n") {
+                        log(&msg).await;
+                    }
+                    return;
+                }
+            };
+            if let Ok(msg) = format!(LOG_SIZE; "{} services\r\n", services.len()) {
+                log(&msg).await;
+            }
+
+            for service in &services {
+                let mut line: String<128> = String::new();
+                let _ = line.push_str("svc ");
+                write_uuid(&mut line, &service.uuid());
+                let range = service.handle_range();
+                let _ = write!(line, " handles {}..={}\r\n", range.start(), range.end());
+                log(&line).await;
+
+                match client.characteristics::<CHARS_MAX>(service).await {
+                    Ok(chars) => {
+                        for c in &chars {
+                            let mut line: String<128> = String::new();
+                            let _ = line.push_str("  chr ");
+                            write_uuid(&mut line, &c.uuid);
+                            let _ = write!(line, " handle {} ", c.handle);
+                            write_props(&mut line, c.props);
+                            let _ = line.push_str("\r\n");
+                            log(&line).await;
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(msg) = format!(128; "  chars failed: {e:?}\r\n") {
+                            log(&msg).await;
+                        }
+                    }
+                }
+            }
+        };
+        // Whichever finishes first ends the select: normally `discover`.
+        select(client.task(), discover).await;
+
+        log("done, disconnecting\r\n").await;
+        conn.disconnect();
     };
 
     let printer = Printer {
         devices: RefCell::new(FnvIndexMap::new()),
+        target_found: Cell::new(false),
     };
     log("starting\r\n").await;
     let usb_futs = join3(usb_fut, read_write_fut, vbus_detect_fut);
-    let ble_futs = join3(mpsl.run(), runner.run_with_handler(&printer), scanner_fut);
+    let ble_futs = join3(mpsl.run(), runner.run_with_handler(&printer), ble_fut);
     join(usb_futs, ble_futs).await;
 }
 
-/// Configure the SoftDevice Controller for scanning + one central connection.
+/// Configure the SoftDevice Controller for extended scanning + one central connection.
+/// Also returns how many bytes of `mem` it needs, so SDC_MEM_SIZE can be tuned.
 fn build_sdc<'d, const N: usize>(
     p: nrf_sdc::Peripherals<'d>,
     rng: &'d mut Rng<'static, Async>,
     mpsl: &'d MultiprotocolServiceLayer<'_>,
     mem: &'d mut nrf_sdc::Mem<N>,
-) -> Result<SoftdeviceController<'d>, nrf_sdc::Error> {
-    // Initialize the SoftDevice Controller
+) -> Result<(SoftdeviceController<'d>, usize), nrf_sdc::Error> {
+    // Initialize the SoftDevice Controller.
+    // sdc.h: support_ext_central covers extended scanner + initiator + central, and
+    // "shall not be called together with" support_scan / support_ext_scan.
     let builder = nrf_sdc::Builder::new()?
-        .support_central()
-        .support_scan()
-        .support_ext_scan()
+        // .support_central()
+        // .support_scan()
+        // .support_ext_scan()
+        .support_ext_central()
         .central_count(1)?
         .peripheral_count(0)?
         .adv_count(0)?;
 
-    // let required_mem = builder.required_memory().unwrap();
+    let required_mem = builder.required_memory()?;
     // log(format!(LOG_SIZE; "required_mem: {required_mem}\r\n").unwrap().as_str()).await;
 
-    builder.build(p, rng, mpsl, mem)
+    Ok((builder.build(p, rng, mpsl, mem)?, required_mem))
 }
 
+/// Queue text of any length for USB, in LOG_SIZE pieces.
+/// Waits when the queue is full, so nothing is dropped (unlike `log_chunked`).
 async fn log(msg: &str) {
-    if let Ok(s) = String::try_from(msg) {
-        LOG.send(s).await;
+    let mut rest = msg;
+    while !rest.is_empty() {
+        let (head, tail) = split_chunk(rest);
+        if let Ok(s) = String::try_from(head) {
+            LOG.send(s).await;
+        }
+        rest = tail;
+    }
+}
+
+/// Split off the first LOG_SIZE bytes of `s`, without cutting a multi-byte char in half.
+fn split_chunk(s: &str) -> (&str, &str) {
+    let mut end = s.len().min(LOG_SIZE);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.split_at(end)
+}
+
+/// 16/32-bit UUIDs as "0x180f"; 128-bit ones in the usual 8-4-4-4-12 form.
+fn write_uuid<const N: usize>(out: &mut String<N>, uuid: &Uuid) {
+    match uuid {
+        Uuid::Uuid16(_) => {
+            let _ = write!(out, "0x{:04x}", uuid.as_short());
+        }
+        Uuid::Uuid32(b) => {
+            let _ = write!(out, "0x{:08x}", u32::from_le_bytes(*b));
+        }
+        Uuid::Uuid128(b) => {
+            // Stored little-endian, so print the bytes back to front.
+            for (i, byte) in b.iter().rev().enumerate() {
+                if matches!(i, 4 | 6 | 8 | 10) {
+                    let _ = out.push('-');
+                }
+                let _ = write!(out, "{byte:02x}");
+            }
+        }
+    }
+}
+
+/// Characteristic properties as short flags:
+/// R = read, W = write, w = write without response, N = notify, I = indicate.
+fn write_props<const N: usize>(out: &mut String<N>, props: CharacteristicProps) {
+    let flags = [
+        (CharacteristicProp::Read, 'R'),
+        (CharacteristicProp::Write, 'W'),
+        (CharacteristicProp::WriteWithoutResponse, 'w'),
+        (CharacteristicProp::Notify, 'N'),
+        (CharacteristicProp::Indicate, 'I'),
+    ];
+    for (prop, flag) in flags {
+        if props.any(&[prop]) {
+            let _ = out.push(flag);
+        }
     }
 }
 
@@ -441,6 +619,18 @@ impl EventHandler for Printer {
                 if is_new || learned {
                     log_device(&report.addr, dev);
                 }
+
+                // Pick the target once: right name and it accepts connections.
+                if !self.target_found.get()
+                    && dev.connectable
+                    && dev.name.as_deref() == Some(TARGET_NAME)
+                {
+                    self.target_found.set(true);
+                    TARGET.signal(Address {
+                        kind: report.addr_kind,
+                        addr: report.addr,
+                    });
+                }
             }
         }
     }
@@ -490,11 +680,7 @@ fn log_device(addr: &BdAddr, dev: &Device) {
 fn log_chunked(s: &str) {
     let mut rest = s;
     while !rest.is_empty() {
-        let mut end = rest.len().min(LOG_SIZE);
-        while !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        let (head, tail) = rest.split_at(end);
+        let (head, tail) = split_chunk(rest);
         if let Ok(chunk) = String::try_from(head) {
             let _ = LOG.try_send(chunk);
         }
