@@ -77,6 +77,8 @@ struct Device {
     connectable: bool,
     /// Local name from its advert or scan response, if it sends one.
     name: Option<String<NAME_SIZE>>,
+    /// Whether `name` is the complete name (0x09) rather than a shortened one (0x08).
+    name_complete: bool,
     /// Bluetooth SIG company id from manufacturer data (0x004c = Apple).
     company: Option<u16>,
     /// How many reports we've had from this address.
@@ -278,7 +280,9 @@ async fn main(_spawner: Spawner) {
 
     let scanner_fut = async {
         let scan_config = ScanConfig {
-            filter_duplicates: FilterDuplicates::Enabled,
+            // Our device table dedupes now. The controller's filter would also drop
+            // repeat scan responses, so names are lost once a device is evicted.
+            filter_duplicates: FilterDuplicates::Disabled,
             ..Default::default()
         };
         let mut scanner = Scanner::new(&mut central);
@@ -354,6 +358,7 @@ impl Device {
             tx_power: None,
             connectable: false,
             name: None,
+            name_complete: false,
             company: None,
             reports: 0,
             last_seen: Instant::now(),
@@ -376,16 +381,16 @@ impl Device {
         let mut learned = false;
         for ad in AdStructure::decode(report.data).flatten() {
             match ad {
-                AdStructure::CompleteLocalName(n) | AdStructure::ShortenedLocalName(n) => {
-                    let name = utf8_prefix(n, NAME_SIZE);
-                    if self.name.as_deref() != Some(name) {
-                        self.name = String::try_from(name).ok();
-                        learned = true;
-                    }
+                AdStructure::CompleteLocalName(n) => learned |= self.set_name(n, true),
+                // Never let a shortened name replace a complete one: many devices send
+                // the short one in the advert and the full one in the scan response.
+                AdStructure::ShortenedLocalName(n) if !self.name_complete => {
+                    learned |= self.set_name(n, false)
                 }
-                // Keep only the company id; the payload changes every few seconds.
+                // Keep only the first company id: devices with several adverts (TVs, PCs)
+                // send different ids, and the payload itself changes every few seconds.
                 AdStructure::ManufacturerSpecificData { company_identifier, .. } => {
-                    if self.company != Some(company_identifier) {
+                    if self.company.is_none() {
                         self.company = Some(company_identifier);
                         learned = true;
                     }
@@ -395,6 +400,17 @@ impl Device {
             }
         }
         learned
+    }
+
+    /// Store a name. Returns true if it changed.
+    fn set_name(&mut self, bytes: &[u8], complete: bool) -> bool {
+        let name = utf8_prefix(bytes, NAME_SIZE);
+        if self.name.as_deref() == Some(name) {
+            return false;
+        }
+        self.name = String::try_from(name).ok();
+        self.name_complete = complete;
+        true
     }
 }
 
