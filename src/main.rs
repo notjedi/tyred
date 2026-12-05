@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use bt_hci::param::{BdAddr, FilterDuplicates, LeExtAdvReportsIter};
+use bt_hci::param::{BdAddr, FilterDuplicates, LeExtAdvReport, LeExtAdvReportsIter};
 use core::cell::RefCell;
 use core::fmt::Write;
 use embassy_executor::Spawner;
@@ -21,11 +21,11 @@ use embassy_nrf::usb::{self, Driver};
 use embassy_nrf::{bind_interrupts, pac, peripherals};
 use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
 use embassy_sync::channel::Channel;
-use embassy_time::Timer;
+use embassy_time::{Instant, Timer};
 use embassy_usb::Builder;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::driver::EndpointError;
-use heapless::index_set::FnvIndexSet;
+use heapless::index_map::FnvIndexMap;
 use heapless::{String, format};
 use nrf_mpsl::{MultiprotocolServiceLayer, raw};
 use nrf_sdc::SoftdeviceController;
@@ -58,8 +58,36 @@ const SDC_MEM_SIZE: usize = 2368;
 const CONNECTIONS_MAX: usize = 1;
 const L2CAP_CHANNELS_MAX: usize = 2;
 
+/// How many devices we remember. Must be a power of two (heapless index map).
+const DEVICES_MAX: usize = 16;
+/// Longest name we keep, in bytes: the Bluetooth spec's max device name length.
+const NAME_SIZE: usize = 248;
+/// Room for one full device line before it's split into LOG_SIZE chunks:
+/// address (17) + rssi (5) + " C" (2) + company (5) + space (1) + name + "\r\n" (2).
+const LINE_SIZE: usize = 32 + NAME_SIZE;
+
+/// Everything we know about one advertiser, merged from all the reports it sends.
+#[derive(Debug)]
+struct Device {
+    /// Signal strength of the latest report, in dBm (closer to 0 = nearer).
+    rssi: i8,
+    /// Transmit power the device says it uses, if it told us.
+    tx_power: Option<i8>,
+    /// Whether it accepts connections (needed later for GATT reads).
+    connectable: bool,
+    /// Local name from its advert or scan response, if it sends one.
+    name: Option<String<NAME_SIZE>>,
+    /// Bluetooth SIG company id from manufacturer data (0x004c = Apple).
+    company: Option<u16>,
+    /// How many reports we've had from this address.
+    reports: u32,
+    /// When we last heard from it; used to evict the stalest device when full.
+    last_seen: Instant,
+}
+
+/// Scan event handler: keeps a table of devices keyed by address.
 struct Printer {
-    seen: RefCell<FnvIndexSet<BdAddr, 16>>,
+    devices: RefCell<FnvIndexMap<BdAddr, Device, DEVICES_MAX>>,
 }
 
 /*
@@ -237,6 +265,17 @@ async fn main(_spawner: Spawner) {
         .build();
     let (mut central, mut runner) = (stack.central(), stack.runner());
 
+    // Our own address, printed the usual way (bytes are stored little-endian, so reversed).
+    // Others see it in our scan requests, since active scanning asks devices for more data.
+    let a = addr.addr.raw();
+    if let Ok(msg) = format!(
+        LOG_SIZE;
+        "our addr: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\r\n",
+        a[5], a[4], a[3], a[2], a[1], a[0]
+    ) {
+        log(&msg).await;
+    }
+
     let scanner_fut = async {
         let scan_config = ScanConfig {
             filter_duplicates: FilterDuplicates::Enabled,
@@ -250,7 +289,7 @@ async fn main(_spawner: Spawner) {
     };
 
     let printer = Printer {
-        seen: RefCell::new(FnvIndexSet::new()),
+        devices: RefCell::new(FnvIndexMap::new()),
     };
     log("starting\r\n").await;
     let usb_futs = join3(usb_fut, read_write_fut, vbus_detect_fut);
@@ -308,73 +347,151 @@ async fn read_write<'d, V: VbusDetect + 'd>(
     }
 }
 
+impl Device {
+    fn new() -> Self {
+        Self {
+            rssi: 0,
+            tx_power: None,
+            connectable: false,
+            name: None,
+            company: None,
+            reports: 0,
+            last_seen: Instant::now(),
+        }
+    }
+
+    /// Merge one report into what we know.
+    /// Returns true when we learned something worth printing (a new name or company).
+    fn update(&mut self, report: &LeExtAdvReport) -> bool {
+        self.rssi = report.rssi;
+        self.reports += 1;
+        self.last_seen = Instant::now();
+        // `|=`: a scan response may not repeat the connectable bit, so never clear it.
+        self.connectable |= report.event_kind.connectable();
+        // 127 means "not available" in the HCI report.
+        if report.tx_power != 127 {
+            self.tx_power = Some(report.tx_power);
+        }
+
+        let mut learned = false;
+        for ad in AdStructure::decode(report.data).flatten() {
+            match ad {
+                AdStructure::CompleteLocalName(n) | AdStructure::ShortenedLocalName(n) => {
+                    let name = utf8_prefix(n, NAME_SIZE);
+                    if self.name.as_deref() != Some(name) {
+                        self.name = String::try_from(name).ok();
+                        learned = true;
+                    }
+                }
+                // Keep only the company id; the payload changes every few seconds.
+                AdStructure::ManufacturerSpecificData { company_identifier, .. } => {
+                    if self.company != Some(company_identifier) {
+                        self.company = Some(company_identifier);
+                        learned = true;
+                    }
+                }
+                AdStructure::TxPowerLevel(p) => self.tx_power = Some(p),
+                _ => {}
+            }
+        }
+        learned
+    }
+}
+
 impl EventHandler for Printer {
     fn on_ext_adv_reports(&self, reports: LeExtAdvReportsIter) {
+        let mut devices = self.devices.borrow_mut();
         for report in reports.flatten() {
-            let a = report.addr.raw();
-
-            // First time we see this address: print it once.
-            // Short labels keep the worst case (rssi -100, len 255) under 64 bytes.
-            if let Ok(true) = self.seen.borrow_mut().insert(report.addr) {
-                let msg_res = format!(
-                    LOG_SIZE;
-                    "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} rssi {} kind {} len {}\r\n",
-                    a[5], a[4], a[3], a[2], a[1], a[0], report.rssi, report.addr_kind.0, report.data.len()
-                );
-                if let Ok(msg) = msg_res {
-                    let _ = LOG.try_send(msg);
+            let is_new = !devices.contains_key(&report.addr);
+            if is_new {
+                if devices.len() == DEVICES_MAX {
+                    // Table full: drop the device we heard from longest ago.
+                    // Phones change their address every ~15 min, so old entries go stale.
+                    let oldest = devices
+                        .iter()
+                        .min_by_key(|(_, d)| d.last_seen)
+                        .map(|(addr, _)| *addr);
+                    if let Some(addr) = oldest {
+                        devices.remove(&addr);
+                    }
+                }
+                if devices.insert(report.addr, Device::new()).is_err() {
+                    continue;
                 }
             }
 
-            // Decode every report, not just the first: the name often arrives
-            // in the scan response, a second report from the same address.
-            for ad in AdStructure::decode(report.data).flatten() {
-                match ad {
-                    AdStructure::Flags(_) => {}
-                    AdStructure::IncompleteServiceUuids16(_) => {}
-                    AdStructure::CompleteServiceUuids16(_) => {}
-                    AdStructure::IncompleteServiceUuids32(_) => {}
-                    AdStructure::CompleteServiceUuids32(_) => {}
-                    AdStructure::IncompleteServiceUuids128(_) => {}
-                    AdStructure::CompleteServiceUuids128(_) => {}
-                    AdStructure::TxPowerLevel(_) => {}
-                    AdStructure::ServiceData16 { .. } => {}
-                    AdStructure::CompleteLocalName(n) | AdStructure::ShortenedLocalName(n) => {
-                        // Leave room for "xx:xx:xx:xx:xx:xx name " (23) and "\r\n" (2).
-                        let n = &n[..n.len().min(LOG_SIZE - 25)];
-                        let name = match core::str::from_utf8(n) {
-                            Ok(s) => s,
-                            // The cut landed inside a multi-byte char: keep the valid part.
-                            Err(e) => core::str::from_utf8(&n[..e.valid_up_to()]).unwrap_or(""),
-                        };
-                        let msg_res = format!(
-                            LOG_SIZE;
-                            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} name {name}\r\n",
-                            a[5], a[4], a[3], a[2], a[1], a[0]
-                        );
-                        if let Ok(msg) = msg_res {
-                            let _ = LOG.try_send(msg);
-                        }
-                    }
-                    AdStructure::ManufacturerSpecificData { company_identifier, payload } => {
-                        // Company id is assigned by the Bluetooth SIG (0x004c = Apple, 0x0006 = Microsoft, 0x0075 = Samsung).
-                        let msg_res = format!(
-                            LOG_SIZE;
-                            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} mfg 0x{:04x} len {} ",
-                            a[5], a[4], a[3], a[2], a[1], a[0], company_identifier, payload.len()
-                        );
-                        if let Ok(mut msg) = msg_res {
-                            // First 8 payload bytes as hex; worst case line is ~55 bytes.
-                            for b in payload.iter().take(8) {
-                                let _ = write!(msg, "{b:02x}");
-                            }
-                            let _ = msg.push_str("\r\n");
-                            let _ = LOG.try_send(msg);
-                        }
-                    }
-                    AdStructure::Unknown { .. } => {}
+            if let Some(dev) = devices.get_mut(&report.addr) {
+                let learned = dev.update(&report);
+                if is_new || learned {
+                    log_device(&report.addr, dev);
                 }
             }
         }
+    }
+}
+
+/// Same as `log_device`, but prints every field via `#[derive(Debug)]`:
+/// "aa:bb:cc:dd:ee:ff Device { rssi: -60, tx_power: None, ... }".
+/// Debug output is wordier (and escapes the name), so it gets a bigger buffer.
+#[allow(dead_code)] // kept for debugging; swap it in where log_device is called
+fn log_device_debug(addr: &BdAddr, dev: &Device) {
+    let a = addr.raw();
+    if let Ok(msg) = format!(
+        512;
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} {:?}\r\n",
+        a[5], a[4], a[3], a[2], a[1], a[0], dev
+    ) {
+        log_chunked(&msg);
+    }
+}
+
+/// One line per device: "aa:bb:cc:dd:ee:ff -60 C 004c name". C = connectable.
+/// Lines longer than LOG_SIZE (long names) go out in several chunks.
+fn log_device(addr: &BdAddr, dev: &Device) {
+    let a = addr.raw();
+    let Ok(mut msg) = format!(
+        LINE_SIZE;
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} {}",
+        a[5], a[4], a[3], a[2], a[1], a[0], dev.rssi
+    ) else {
+        return;
+    };
+    if dev.connectable {
+        let _ = msg.push_str(" C");
+    }
+    if let Some(c) = dev.company {
+        let _ = write!(msg, " {c:04x}");
+    }
+    if let Some(name) = &dev.name {
+        let _ = write!(msg, " {name}");
+    }
+    let _ = msg.push_str("\r\n");
+    log_chunked(&msg);
+}
+
+/// Send text of any length through LOG in LOG_SIZE pieces.
+/// Cuts only on char boundaries, so a multi-byte char is never split across two pieces.
+fn log_chunked(s: &str) {
+    let mut rest = s;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(LOG_SIZE);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (head, tail) = rest.split_at(end);
+        if let Ok(chunk) = String::try_from(head) {
+            let _ = LOG.try_send(chunk);
+        }
+        rest = tail;
+    }
+}
+
+/// First `max` bytes of `bytes` as text, without cutting a multi-byte char in half.
+fn utf8_prefix(bytes: &[u8], max: usize) -> &str {
+    let b = &bytes[..bytes.len().min(max)];
+    match core::str::from_utf8(b) {
+        Ok(s) => s,
+        // Keep only the valid part (a cut emoji, or a device sending junk).
+        Err(e) => core::str::from_utf8(&b[..e.valid_up_to()]).unwrap_or(""),
     }
 }
