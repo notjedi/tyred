@@ -35,8 +35,8 @@ pub enum Target<'a> {
     Addr(BdAddr),
 }
 
-/// Scan forever. `handler` (the one the runner is feeding) logs every nearby
-/// device once, and `target`'s sensor reading whenever it changes.
+/// Scan forever. `handler` (the one the runner is feeding) logs `target` once
+/// when found, and its sensor reading whenever it changes. Others aren't logged.
 pub async fn watch<'a>(
     central: &mut Central<'_, SoftdeviceController<'_>, DefaultPacketPool>,
     handler: &ScanHandler<'a>,
@@ -165,18 +165,17 @@ impl ScanHandler<'_> {
         }
     }
 
-    /// If `report` is from the target sensor and its reading changed, log it.
-    fn log_reading(&self, report: &LeExtAdvReport, dev: &Device) {
-        let Some(target) = self.target.get() else {
-            return;
-        };
-        let matches = match target {
-            Target::Name(name) => dev.name.as_deref() == Some(name),
-            Target::Addr(addr) => report.addr == addr,
-        };
-        if !matches {
-            return;
+    /// Whether `report` (merged into `dev`) comes from the target sensor.
+    fn is_target(&self, report: &LeExtAdvReport, dev: &Device) -> bool {
+        match self.target.get() {
+            Some(Target::Name(name)) => dev.name.as_deref() == Some(name),
+            Some(Target::Addr(addr)) => report.addr == addr,
+            None => false,
         }
+    }
+
+    /// Log the target sensor's reading if it changed.
+    fn log_reading(&self, report: &LeExtAdvReport) {
         // Scan responses carry no reading; they're skipped here.
         let Some(reading) = Reading::parse(report.data) else {
             return;
@@ -215,10 +214,17 @@ impl EventHandler for ScanHandler<'_> {
 
             if let Some(dev) = devices.get_mut(&report.addr) {
                 let learned = dev.update(&report);
+                // Every device is still tracked (we need its name to match it),
+                // but only the target is logged.
+                if !self.is_target(&report, dev) {
+                    continue;
+                }
+                // A device's first report often has no name yet, so it can't match;
+                // it gets logged here once the name is learned.
                 if is_new || learned {
                     log_device(&report.addr, dev);
                 }
-                self.log_reading(&report, dev);
+                self.log_reading(&report);
             }
         }
     }
