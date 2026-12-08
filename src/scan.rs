@@ -1,22 +1,21 @@
 //! Scanning: a table of nearby devices built from advertising reports,
-//! and picking the target device out of it.
+//! and the target sensor's readings decoded from its adverts.
 
 use bt_hci::param::{BdAddr, FilterDuplicates, LeExtAdvReport, LeExtAdvReportsIter};
 use core::cell::{Cell, RefCell};
 use core::fmt::Write;
-use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
-use embassy_sync::signal::Signal;
 use embassy_time::Instant;
+use heapless::format;
+use heapless::String;
 use heapless::index_map::FnvIndexMap;
-use heapless::{String, Vec, format};
 use nrf_sdc::SoftdeviceController;
-use trouble_host::Address;
 use trouble_host::advertise::AdStructure;
 use trouble_host::connection::ScanConfig;
 use trouble_host::prelude::{Central, DefaultPacketPool, EventHandler};
 use trouble_host::scan::Scanner;
 
-use crate::log::{Mac, log, log_chunked, utf8_prefix};
+use crate::log::{LOG_SIZE, Mac, log, log_chunked, utf8_prefix};
+use crate::tpms::Reading;
 
 /// How many devices we remember. Must be a power of two (heapless index map).
 const DEVICES_MAX: usize = 16;
@@ -26,10 +25,7 @@ pub const NAME_SIZE: usize = 248;
 /// address (17) + rssi (5) + " C" (2) + company (5) + space (1) + name + "\r\n" (2).
 const LINE_SIZE: usize = 32 + NAME_SIZE;
 
-/// The scan handler (sync) hands the target's address to the BLE future (async) through this.
-static TARGET: Signal<ThreadModeRawMutex, Address> = Signal::new();
-
-/// Which device to look for while scanning.
+/// Which device to watch while scanning.
 #[derive(Clone, Copy)]
 pub enum Target<'a> {
     /// Match the advertised local name exactly.
@@ -39,50 +35,27 @@ pub enum Target<'a> {
     Addr(BdAddr),
 }
 
-/// Scan until `handler` spots `target` (connectable only), then stop scanning
-/// and return its address. `handler` must be the one the runner is feeding.
-pub async fn find_target<'a>(
+/// Scan forever. `handler` (the one the runner is feeding) logs every nearby
+/// device once, and `target`'s sensor reading whenever it changes.
+pub async fn watch<'a>(
     central: &mut Central<'_, SoftdeviceController<'_>, DefaultPacketPool>,
     handler: &ScanHandler<'a>,
     target: Target<'a>,
-) -> Option<Address> {
-    // Clear any address left from an earlier search, then start looking.
-    TARGET.reset();
-    handler.want.set(Some(target));
-    // Log this device's advert payload from now on, even after it's found.
-    handler.watch.set(Some(target));
+) {
+    handler.target.set(Some(target));
 
     let scan_config = ScanConfig {
-        // Our device table dedupes now. The controller's filter would also drop
-        // repeat scan responses, so names are lost once a device is evicted.
-        filter_duplicates: FilterDuplicates::Disabled,
-        ..Default::default()
-    };
-    let mut scanner = Scanner::new(central);
-    let Ok(session) = scanner.scan_ext(&scan_config).await else {
-        log("scan failed\r\n").await;
-        return None;
-    };
-    let target = TARGET.wait().await;
-    // Dropping the session only *requests* a stop; the runner disables
-    // scanning later. `stop()` waits until the controller has really
-    // stopped, otherwise connecting gets "Command Disallowed".
-    session.stop().await;
-    Some(target)
-}
-
-/// Scan forever. The handler keeps logging the watched device's advert payload.
-pub async fn watch(central: &mut Central<'_, SoftdeviceController<'_>, DefaultPacketPool>) {
-    let scan_config = ScanConfig {
+        // Our device table dedupes. The controller's filter would also drop
+        // repeat adverts, and we need every one to see readings change.
         filter_duplicates: FilterDuplicates::Disabled,
         ..Default::default()
     };
     let mut scanner = Scanner::new(central);
     let Ok(_session) = scanner.scan_ext(&scan_config).await else {
-        log("watch scan failed\r\n").await;
+        log("scan failed\r\n").await;
         return;
     };
-    log("watching target adverts\r\n").await;
+    log("scanning\r\n").await;
     // Keep `_session` alive: dropping it stops the scan.
     core::future::pending::<()>().await;
 }
@@ -94,7 +67,7 @@ struct Device {
     rssi: i8,
     /// Transmit power the device says it uses, if it told us.
     tx_power: Option<i8>,
-    /// Whether it accepts connections (needed later for GATT reads).
+    /// Whether it accepts connections.
     connectable: bool,
     /// Local name from its advert or scan response, if it sends one.
     name: Option<String<NAME_SIZE>>,
@@ -174,79 +147,48 @@ impl Device {
 }
 
 /// Scan event handler: keeps a table of devices keyed by address,
-/// and signals TARGET when the wanted device shows up.
+/// and logs the target sensor's reading whenever it changes.
 pub struct ScanHandler<'a> {
     devices: RefCell<FnvIndexMap<BdAddr, Device, DEVICES_MAX>>,
-    /// What `find_target` is looking for. Cleared once found, so we only pick it once.
-    want: Cell<Option<Target<'a>>>,
-    /// Device whose advert payload we log whenever its manufacturer data changes.
-    /// Stays set after the target is found.
-    watch: Cell<Option<Target<'a>>>,
-    /// Last manufacturer data seen from `watch`, to log only changes.
-    last_mfg: RefCell<Vec<u8, MFG_MAX>>,
+    /// The sensor whose readings we log. Set by `watch`.
+    target: Cell<Option<Target<'a>>>,
+    /// Last reading logged, so only changes are printed.
+    last: Cell<Option<Reading>>,
 }
 
 impl ScanHandler<'_> {
     pub fn new() -> Self {
         Self {
             devices: RefCell::new(FnvIndexMap::new()),
-            want: Cell::new(None),
-            watch: Cell::new(None),
-            last_mfg: RefCell::new(Vec::new()),
+            target: Cell::new(None),
+            last: Cell::new(None),
         }
     }
 
-    /// If `report` is from the watched device and its manufacturer data changed,
-    /// log the whole advert as raw hex.
-    fn log_watched(&self, report: &LeExtAdvReport, dev: &Device) {
-        let Some(watch) = self.watch.get() else {
+    /// If `report` is from the target sensor and its reading changed, log it.
+    fn log_reading(&self, report: &LeExtAdvReport, dev: &Device) {
+        let Some(target) = self.target.get() else {
             return;
         };
-        let matches = match watch {
+        let matches = match target {
             Target::Name(name) => dev.name.as_deref() == Some(name),
             Target::Addr(addr) => report.addr == addr,
         };
         if !matches {
             return;
         }
-        // Change detection uses manufacturer data only: scan responses (name only)
-        // would otherwise alternate with adverts and log every time.
-        let Some(mfg) = mfg_data(report.data) else {
+        // Scan responses carry no reading; they're skipped here.
+        let Some(reading) = Reading::parse(report.data) else {
             return;
         };
-        let mut last = self.last_mfg.borrow_mut();
-        if last.as_slice() == mfg {
+        if self.last.get() == Some(reading) {
             return;
         }
-        last.clear();
-        let _ = last.extend_from_slice(&mfg[..mfg.len().min(MFG_MAX)]);
-        log_advert(report);
+        self.last.set(Some(reading));
+        if let Ok(msg) = format!(LOG_SIZE; "{reading}\r\n") {
+            log_chunked(&msg);
+        }
     }
-}
-
-/// Longest manufacturer data we remember for change detection.
-const MFG_MAX: usize = 64;
-
-/// The manufacturer-specific data payload of an advert (company id not included).
-fn mfg_data(data: &[u8]) -> Option<&[u8]> {
-    AdStructure::decode(data)
-        .flatten()
-        .find_map(|ad| match ad {
-            AdStructure::ManufacturerSpecificData { payload, .. } => Some(payload),
-            _ => None,
-        })
-}
-
-/// "adv -60 02 01 06 07 ff 00 00 12 34 ...": rssi, then the raw advert bytes.
-/// Raw layout: [len][type][len-1 bytes of data], repeated. 0xff = manufacturer data.
-fn log_advert(report: &LeExtAdvReport) {
-    let mut msg: String<LINE_SIZE> = String::new();
-    let _ = write!(msg, "adv {}", report.rssi);
-    for b in report.data {
-        let _ = write!(msg, " {b:02x}");
-    }
-    let _ = msg.push_str("\r\n");
-    log_chunked(&msg);
 }
 
 impl EventHandler for ScanHandler<'_> {
@@ -276,23 +218,7 @@ impl EventHandler for ScanHandler<'_> {
                 if is_new || learned {
                     log_device(&report.addr, dev);
                 }
-                self.log_watched(&report, dev);
-
-                // Pick the target once: it matches and it accepts connections.
-                let Some(want) = self.want.get() else {
-                    continue;
-                };
-                let matches = match want {
-                    Target::Name(name) => dev.name.as_deref() == Some(name),
-                    Target::Addr(addr) => report.addr == addr,
-                };
-                if matches && dev.connectable {
-                    self.want.set(None);
-                    TARGET.signal(Address {
-                        kind: report.addr_kind,
-                        addr: report.addr,
-                    });
-                }
+                self.log_reading(&report, dev);
             }
         }
     }

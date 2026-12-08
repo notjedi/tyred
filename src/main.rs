@@ -2,10 +2,9 @@
 #![no_main]
 
 mod ble;
-mod decode;
-mod gatt;
 mod log;
 mod scan;
+mod tpms;
 mod usb;
 
 use embassy_executor::Spawner;
@@ -27,7 +26,7 @@ use crate::ble::SDC_MEM_SIZE;
 use crate::log::{LOG_SIZE, log};
 use crate::scan::Target;
 
-/// Name of the device we connect to and explore over GATT.
+/// Name of the tyre sensor whose advertised readings we log.
 const TARGET_NAME: &str = "DJTPMS";
 
 bind_interrupts!(struct Irqs {
