@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tyred renders</title>
+<!--
+  Every render written by render_final.py, grouped. Serve this folder, then open the page:
+      python3 measure_server.py            # http://localhost:8765/gallery.html  (?v=enclosure_top_buttons)
+  A shot that has not been rendered yet is left out.
+-->
+<style>
+  :root { --bg:#f6f7f8; --panel:#fff; --text:#14161a; --muted:#5d626b; --line:#d3d6db; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#15171a; --panel:#1e2125; --text:#eceef1; --muted:#a2a8b1; --line:#343941; } }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.55 -apple-system,system-ui,sans-serif; }
+  main { max-width:1200px; margin:0 auto; padding:24px 16px 60px; }
+  h1 { font-size:24px; margin:0 0 4px; } h2 { font-size:19px; margin:30px 0 4px; }
+  .sub { color:var(--muted); margin:4px 0 12px; } a { color:inherit; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(260px, 1fr)); gap:14px; }
+  figure { margin:0; background:var(--panel); border:1px solid var(--line); border-radius:12px; overflow:hidden; cursor:zoom-in; }
+  figure img { width:100%; display:block; aspect-ratio:4/3; object-fit:cover; }
+  figcaption { padding:8px 12px 10px; }
+  figcaption b { display:block; font-weight:600; } figcaption span { color:var(--muted); font-size:13px; }
+  dialog { border:0; padding:0; background:transparent; max-width:96vw; max-height:96vh; }
+  dialog::backdrop { background:rgba(0,0,0,.8); }
+  dialog img { max-width:96vw; max-height:90vh; display:block; border-radius:8px; cursor:zoom-out; }
+  dialog p { color:#fff; margin:8px 0 0; text-align:center; }
+</style>
+</head>
+<body>
+<main>
+<h1>tyred: renders</h1>
+<p class="sub">Click a picture to enlarge it. See also the <a href="viewer.html">3D viewer</a>,
+the <a href="parts_spec.html">parts spec</a> and the <a href="measure.html">measurement form</a>.</p>
+<div id="groups"></div>
+</main>
+<dialog id="big"><img alt=""><p></p></dialog>
+
+<script>
+const VARIANT = new URLSearchParams(location.search).get("v") || "enclosure_top_buttons";
+const GROUPS = [
+  ["The finished device", [
+    ["front", "Front, at an angle", "Display lit, button caps on top, keyring on the corner"],
+    ["back", "Back, at an angle", "Cover with its 2 screws; slide switch knob on the side"],
+    ["top", "From above", "The two button caps"],
+  ]],
+  ["Every side, straight on", [
+    ["side_front", "Front", "Display window"],
+    ["side_back", "Back", "Cover, 2 screws at the bottom"],
+    ["side_left", "Left", "Slide switch knob in its slot"],
+    ["side_right", "Right", ""],
+    ["side_top", "Top", "Button caps"],
+    ["side_bottom", "Bottom", "USB-C port; the cover's tooth closes the notch"],
+  ]],
+  ["Inside, one layer at a time", [
+    ["open_back", "Cover off", "The battery, standing inside the frame's legs"],
+    ["open_xiao", "Battery off", "XIAO on the frame, slide switch on the left wall"],
+    ["open_frame", "XIAO off", "The inner frame with both button switches in their pockets"],
+    ["open_display", "Frame off", "The back of the display on its 4 pins"],
+    ["open_shell", "Display off", "The empty shell: glass pocket, pins, screw bosses, button caps"],
+  ]],
+  ["Cut open", [
+    ["cutaway", "Through the right button", "Cap, switch, ledge, and the stack front to back"],
+    ["cutaway_middle", "Through the middle", "Display header, XIAO, USB-C, battery"],
+    ["cutaway_left", "Through the left button", "Left button and the slide switch"],
+    ["exploded", "Pulled apart", "Every part, front to back"],
+  ]],
+  ["Printed parts on their own", [
+    ["part_frame", "Inner frame, back", "Switch pockets, ledges, leg slots, XIAO hooks and rails"],
+    ["part_frame_front", "Inner frame, front", "The face that sits behind the display, with its relief"],
+    ["part_cover", "Cover, inside", "Lip, top hook, USB-C tooth, 2 battery side bars, slide switch fingers"],
+  ]],
+];
+
+const big = document.getElementById("big");
+big.onclick = () => big.close();
+const root = document.getElementById("groups");
+for (const [title, shots] of GROUPS) {
+  const h = document.createElement("h2"); h.textContent = title;
+  const grid = document.createElement("div"); grid.className = "grid";
+  root.append(h, grid);
+  for (const [name, label, note] of shots) {
+    const fig = document.createElement("figure");
+    const img = document.createElement("img");
+    img.loading = "lazy"; img.alt = label + ". " + note;
+    img.src = `out/${VARIANT}/final_${name}.png`;
+    img.onerror = () => fig.remove();  // not rendered yet
+    const cap = document.createElement("figcaption");
+    const b = document.createElement("b"); b.textContent = label;
+    const s = document.createElement("span"); s.textContent = note;
+    cap.append(b, s); fig.append(img, cap); grid.append(fig);
+    fig.onclick = () => {
+      big.querySelector("img").src = img.src;
+      big.querySelector("p").textContent = label + (note ? ": " + note : "");
+      big.showModal();
+    };
+  }
+}
+</script>
+</body>
+</html>
